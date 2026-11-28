@@ -1,0 +1,304 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: AtlasEngine private ECS Fargate services with a pre-existing PostgreSQL database.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  TaskSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Existing VPC subnets with access to AWS service endpoints.
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Existing PostgreSQL security group in the same VPC.
+  OperatorSecurityGroup:
+    Type: String
+    Default: ""
+    AllowedPattern: '^(|sg-[a-f0-9]+)$'
+    Description: Optional security group of a private API client host.
+  DatabaseUrlSecretArn:
+    Type: String
+    AllowedPattern: '^arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:.+$'
+    Description: Full ARN of a same-region Secrets Manager plaintext PostgreSQL URL.
+  ApiTokenSecretArn:
+    Type: String
+    AllowedPattern: '^arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:.+$'
+    Description: Full ARN of a same-region Secrets Manager plaintext API token.
+  PrivateDnsNamespace:
+    Type: String
+    Default: atlas.internal
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]*[a-z0-9]$'
+  ImageDigest:
+    Type: String
+    Default: ""
+    AllowedPattern: '^(|sha256:[a-f0-9]{64})$'
+    Description: Image digest in the stack ECR repository, blank during bootstrap.
+  CoordinatorCount:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 8
+  WorkerCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 32
+  WorkerMemoryMB:
+    Type: Number
+    Default: 384
+    MinValue: 1
+    MaxValue: 512
+
+Conditions:
+  DeployServices: !Not [!Equals [!Ref ImageDigest, ""]]
+  AllowOperator: !And
+    - !Condition DeployServices
+    - !Not [!Equals [!Ref OperatorSecurityGroup, ""]]
+
+Resources:
+  Repository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 7
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: runtime-bootstrap
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !GetAtt Repository.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt LogGroup.Arn
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: [!Ref DatabaseUrlSecretArn, !Ref ApiTokenSecretArn]
+
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: DeployServices
+    Properties:
+      GroupDescription: AtlasEngine worker tasks without inbound listeners
+      VpcId: !Ref VpcId
+
+  CoordinatorSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: DeployServices
+    Properties:
+      GroupDescription: AtlasEngine coordinator accepts private callers only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref WorkerSecurityGroup
+
+  OperatorIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: AllowOperator
+    Properties:
+      GroupId: !Ref CoordinatorSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      SourceSecurityGroupId: !Ref OperatorSecurityGroup
+
+  DatabaseIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: DeployServices
+    Properties:
+      GroupId: !Ref DatabaseSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !Ref CoordinatorSecurityGroup
+
+  Namespace:
+    Type: AWS::ServiceDiscovery::PrivateDnsNamespace
+    Condition: DeployServices
+    Properties:
+      Name: !Ref PrivateDnsNamespace
+      Vpc: !Ref VpcId
+
+  CoordinatorDiscovery:
+    Type: AWS::ServiceDiscovery::Service
+    Condition: DeployServices
+    Properties:
+      Name: coordinator
+      NamespaceId: !GetAtt Namespace.Id
+      DnsConfig:
+        DnsRecords:
+          - Type: A
+            TTL: 10
+        RoutingPolicy: MULTIVALUE
+      HealthCheckCustomConfig:
+        FailureThreshold: 1
+
+  CoordinatorTask:
+    Type: AWS::ECS::TaskDefinition
+    Condition: DeployServices
+    Properties:
+      Family: !Sub "${AWS::StackName}-coordinator"
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: X86_64
+      Cpu: "256"
+      Memory: "512"
+      ContainerDefinitions:
+        - Name: coordinator
+          Image: !Sub "${Repository.RepositoryUri}@${ImageDigest}"
+          Essential: true
+          ReadonlyRootFilesystem: true
+          StopTimeout: 30
+          Environment:
+            - Name: BIND_HOST
+              Value: 0.0.0.0
+          PortMappings:
+            - ContainerPort: 8080
+          Secrets:
+            - Name: DATABASE_URL
+              ValueFrom: !Ref DatabaseUrlSecretArn
+            - Name: ATLAS_API_TOKEN
+              ValueFrom: !Ref ApiTokenSecretArn
+          HealthCheck:
+            Command: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+            Interval: 10
+            Timeout: 4
+            Retries: 3
+            StartPeriod: 20
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: coordinator
+
+  WorkerTask:
+    Type: AWS::ECS::TaskDefinition
+    Condition: DeployServices
+    Properties:
+      Family: !Sub "${AWS::StackName}-worker"
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: X86_64
+      Cpu: "256"
+      Memory: "512"
+      ContainerDefinitions:
+        - Name: worker
+          Image: !Sub "${Repository.RepositoryUri}@${ImageDigest}"
+          Command: ["worker", !Sub "http://coordinator.${PrivateDnsNamespace}:8080"]
+          Essential: true
+          ReadonlyRootFilesystem: true
+          StopTimeout: 30
+          Environment:
+            - Name: WORKER_MEMORY_MB
+              Value: !Ref WorkerMemoryMB
+          Secrets:
+            - Name: ATLAS_API_TOKEN
+              ValueFrom: !Ref ApiTokenSecretArn
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: worker
+
+  CoordinatorService:
+    Type: AWS::ECS::Service
+    Condition: DeployServices
+    DependsOn: DatabaseIngress
+    Properties:
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref CoordinatorTask
+      LaunchType: FARGATE
+      PlatformVersion: "1.4.0"
+      DesiredCount: !Ref CoordinatorCount
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+        MaximumPercent: 200
+        MinimumHealthyPercent: 100
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups: [!Ref CoordinatorSecurityGroup]
+          Subnets: !Ref TaskSubnets
+      ServiceRegistries:
+        - RegistryArn: !GetAtt CoordinatorDiscovery.Arn
+
+  WorkerService:
+    Type: AWS::ECS::Service
+    Condition: DeployServices
+    DependsOn: CoordinatorService
+    Properties:
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref WorkerTask
+      LaunchType: FARGATE
+      PlatformVersion: "1.4.0"
+      DesiredCount: !Ref WorkerCount
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+        MaximumPercent: 200
+        MinimumHealthyPercent: 100
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups: [!Ref WorkerSecurityGroup]
+          Subnets: !Ref TaskSubnets
+
+Outputs:
+  RepositoryName:
+    Value: !Ref Repository
+  RepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri
+  ClusterName:
+    Value: !Ref Cluster
+  LogGroupName:
+    Value: !Ref LogGroup
+  CoordinatorUrl:
+    Condition: DeployServices
+    Value: !Sub "http://coordinator.${PrivateDnsNamespace}:8080"
+  CoordinatorServiceName:
+    Condition: DeployServices
+    Value: !GetAtt CoordinatorService.Name
+  WorkerServiceName:
+    Condition: DeployServices
+    Value: !GetAtt WorkerService.Name

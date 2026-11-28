@@ -1,0 +1,9 @@
+.git
+.github
+.env
+.env.*
+jobs.json
+atlas
+atlasengine
+*.exe
+*.zip

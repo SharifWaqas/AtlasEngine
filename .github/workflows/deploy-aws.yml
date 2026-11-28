@@ -1,0 +1,79 @@
+name: Deploy AtlasEngine to AWS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atlas-aws-portfolio
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref_name == github.event.repository.default_branch
+    uses: ./.github/workflows/test.yml
+
+  validate-aws:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - run: docker build --platform=linux/amd64 --target aws .
+
+  deploy:
+    needs: validate-aws
+    environment: aws-portfolio
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      STACK_NAME: ${{ vars.AWS_STACK_NAME }}
+      CFN_ROLE_ARN: ${{ vars.AWS_CLOUDFORMATION_ROLE_ARN }}
+      AWS_PAGER: ""
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Ship the commit image and roll out its digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${STACK_NAME:?AWS_STACK_NAME is required}"
+          : "${CFN_ROLE_ARN:?AWS_CLOUDFORMATION_ROLE_ARN is required}"
+          output() {
+            aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+              --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue | [0]" --output text
+          }
+          repository="$(output RepositoryName)"
+          registry_uri="$(output RepositoryUri)"
+          [[ -n "$repository" && "$repository" != None ]]
+          [[ -n "$registry_uri" && "$registry_uri" != None ]]
+          image_digest() {
+            aws ecr batch-get-image --repository-name "$repository" --image-ids imageTag="$GITHUB_SHA" \
+              --query 'images[0].imageId.imageDigest' --output text
+          }
+          digest="$(image_digest)"
+          if [[ "$digest" == None ]]; then
+            registry="${registry_uri%%/*}"
+            aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+            docker build --platform=linux/amd64 --target aws --tag "$registry_uri:$GITHUB_SHA" .
+            docker push "$registry_uri:$GITHUB_SHA"
+            digest="$(image_digest)"
+          fi
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          aws cloudformation deploy --stack-name "$STACK_NAME" \
+            --template-file infra/aws/atlas.yaml --capabilities CAPABILITY_IAM \
+            --role-arn "$CFN_ROLE_ARN" --parameter-overrides ImageDigest="$digest" \
+            --no-fail-on-empty-changeset

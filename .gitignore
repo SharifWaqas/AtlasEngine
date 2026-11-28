@@ -1,0 +1,7 @@
+jobs.json
+atlas-*
+*.exe
+atlasengine
+.env
+.env.*
+__pycache__/

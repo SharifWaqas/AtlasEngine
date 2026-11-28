@@ -1,0 +1,34 @@
+groups:
+  - name: atlas
+    rules:
+      - alert: AtlasCoordinatorScrapeDown
+        expr: up{job="atlas"} == 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: Prometheus cannot scrape the AtlasEngine coordinator.
+      - alert: AtlasQueueUnavailable
+        expr: atlas_queue_up{job="atlas"} == 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: The AtlasEngine coordinator cannot read the queue.
+      - alert: AtlasQueueGrowing
+        expr: delta((max(atlas_jobs{job="atlas",state="queued"}))[5m:15s]) > 25
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: The AtlasEngine queue has grown by more than 25 jobs over five minutes.
+      - alert: AtlasCoordinatorHTTP5xx
+        expr: |
+          (sum(rate(atlas_http_requests_total{job="atlas",status=~"5.."}[5m]))
+          /
+          clamp_min(sum(rate(atlas_http_requests_total{job="atlas"}[5m])), 0.001)) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: AtlasEngine coordinator 5xx responses exceeded five percent.

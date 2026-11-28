@@ -41,7 +41,9 @@ def main():
     atlas = f"http://127.0.0.1:{os.getenv('ATLAS_HTTP_PORT') or '8080'}"
     prometheus = f"http://127.0.0.1:{os.getenv('ATLAS_PROMETHEUS_PORT') or '9090'}"
     grafana = f"http://127.0.0.1:{os.getenv('ATLAS_GRAFANA_PORT') or '3000'}"
-    token = os.getenv("ATLAS_API_TOKEN") or "atlas-local-demo-token"
+    token = os.getenv("ATLAS_API_TOKEN")
+    password = os.getenv("GRAFANA_ADMIN_PASSWORD")
+    require(token and password, "Set ATLAS_API_TOKEN and GRAFANA_ADMIN_PASSWORD")
     auth = {"Authorization": f"Bearer {token}"}
     key = f"compose-smoke-{uuid.uuid4()}"
     payload = {"key": key, "kind": "hash", "payload": "atlas-smoke"}
@@ -99,7 +101,6 @@ def main():
         return any(float(sample["value"][1]) >= 1 for sample in result["data"]["result"])
 
     eventually("Prometheus observed the completed job", prometheus_scraped_queue)
-    password = os.getenv("GRAFANA_ADMIN_PASSWORD") or "atlas-local-demo-admin"
     grafana_auth = {"Authorization": "Basic " + b64encode(f"atlas:{password}".encode()).decode()}
     eventually(
         "Grafana dashboard provisioning",

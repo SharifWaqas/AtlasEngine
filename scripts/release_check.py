@@ -30,9 +30,14 @@ def go_checks(env, race):
 def compose_checks(env, race):
     run("docker", "info", "--format", "{{.ServerVersion}}", env=env, timeout=15)
     project = "atlas-release-" + secrets.token_hex(5)
-    isolated = env | {
-        "ATLAS_API_TOKEN": secrets.token_urlsafe(24),
-        "GRAFANA_ADMIN_PASSWORD": secrets.token_urlsafe(24),
+    credentials = {
+        name: secrets.token_urlsafe(24)
+        for name in ("ATLAS_POSTGRES_PASSWORD", "ATLAS_API_TOKEN", "GRAFANA_ADMIN_PASSWORD")
+    }
+    if env.get("GITHUB_ACTIONS") == "true":
+        for value in credentials.values():
+            print(f"::add-mask::{value}", flush=True)
+    isolated = env | credentials | {
         "ATLAS_HTTP_PORT": "0",
         "ATLAS_PROMETHEUS_PORT": "0",
         "ATLAS_GRAFANA_PORT": "0",
@@ -63,7 +68,8 @@ def compose_checks(env, race):
                 "ATLAS_HTTP_PORT": port("coordinator", "8080"),
                 "ATLAS_PROMETHEUS_PORT": port("prometheus", "9090"),
                 "ATLAS_GRAFANA_PORT": port("grafana", "3000"),
-                "ATLAS_TEST_DATABASE_URL": f"postgres://atlas:atlas-compose-db@127.0.0.1:{db_port}/atlas?sslmode=disable",
+                "ATLAS_TEST_DATABASE_URL": f"postgres://atlas@127.0.0.1:{db_port}/atlas?sslmode=disable",
+                "PGPASSWORD": credentials["ATLAS_POSTGRES_PASSWORD"],
                 "ATLAS_TEST_CHAOS": "1",
                 "ATLAS_TEST_NETWORK": "1",
             }

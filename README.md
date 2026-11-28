@@ -19,6 +19,14 @@ flowchart TD
 
 ## Run locally
 
+Create a local `.env` file at the repository root or export the same variables in your shell. Set each variable to a different randomly generated value. For example, run `python -c "import secrets; print(secrets.token_urlsafe(24))"` once per variable. Git and Docker builds exclude `.env` files.
+
+```dotenv
+ATLAS_POSTGRES_PASSWORD=<postgres-password>
+ATLAS_API_TOKEN=<api-token>
+GRAFANA_ADMIN_PASSWORD=<grafana-password>
+```
+
 Start Docker with Compose and run this from the repository root.
 
 ```sh
@@ -29,7 +37,8 @@ Submit a hash job from PowerShell and read its state.
 
 ```powershell
 $baseUrl = 'http://localhost:8080'
-$headers = @{ Authorization = 'Bearer atlas-local-demo-token' }
+$token = (docker compose exec -T coordinator printenv ATLAS_API_TOKEN).Trim()
+$headers = @{ Authorization = "Bearer $token" }
 $body = @{ key = 'readme-demo'; payload = 'hello'; priority = 5 } | ConvertTo-Json
 $job = Invoke-RestMethod "$baseUrl/jobs" -Method Post -Headers $headers -ContentType 'application/json' -Body $body
 Invoke-RestMethod "$baseUrl/jobs/$($job.id)" -Headers $headers
@@ -38,18 +47,21 @@ Invoke-RestMethod "$baseUrl/jobs/$($job.id)" -Headers $headers
 In Bash or Zsh, use the following commands. Replace `JOB_ID` with the `id` from the first response.
 
 ```sh
+token=$(docker compose exec -T coordinator printenv ATLAS_API_TOKEN)
 curl -fsS http://localhost:8080/jobs \
-  -H 'Authorization: Bearer atlas-local-demo-token' \
+  -H "Authorization: Bearer $token" \
   -H 'Content-Type: application/json' \
   --data '{"key":"readme-demo","payload":"hello","priority":5}'
 
 curl -fsS http://localhost:8080/jobs/JOB_ID \
-  -H 'Authorization: Bearer atlas-local-demo-token'
+  -H "Authorization: Bearer $token"
 ```
 
 Repeat the status request until `state` is `done`. The `result` field contains the SHA-256 digest of `hello`. To try batch inference, submit a job with `kind` set to `inference` and use the payload example in the [model card](docs/model-card.md).
 
-Open [Grafana](http://localhost:3000) with the local demo credentials `atlas` / `atlas-local-demo-admin` to see queue and worker metrics. [Prometheus](http://localhost:9090) is also available. Run `docker compose down` to stop the stack and keep the named volumes.
+Open [Grafana](http://localhost:3000) with the `atlas` username and the password you set in `GRAFANA_ADMIN_PASSWORD` to see queue and worker metrics. [Prometheus](http://localhost:9090) is also available. Run `docker compose down` to stop the stack and keep the named volumes.
+
+PostgreSQL and Grafana read their initial passwords when their volumes are created. For an existing stack, use the passwords already set in those services or rotate them before changing the environment values.
 
 ## Verified results
 
@@ -59,9 +71,9 @@ Open [Grafana](http://localhost:3000) with the local demo credentials `atlas` / 
 | Heterogeneous scheduling simulation | The optimal scheduler assigned all 32 jobs in the first round. FIFO and greedy each assigned 16 in that round. |
 | GitHub Actions | Go race tests with PostgreSQL, Docker Compose release checks, and CloudFormation lint passed. |
 
-[Benchmark methodology](docs/benchmarks.md) · [Passing GitHub Actions run](https://github.com/SharifWaqas/AtlasEngine/actions/runs/46102412799)
+[Benchmark methodology](docs/benchmarks.md) � [Passing GitHub Actions run](https://github.com/SharifWaqas/AtlasEngine/actions/runs/46102412799)
 
-To reproduce the Compose release checks, run `python scripts/release_check.py --compose` with Python 3.10+, Go, and Docker running. The script starts an isolated stack, tests PostgreSQL integration and worker crash recovery, checks Prometheus and Grafana, runs the 100-job load test, and removes the temporary stack.
+To reproduce the Compose release checks, run `python scripts/release_check.py --compose` with Python 3.10+, Go, and Docker running. The script generates fresh credentials for an isolated stack, tests PostgreSQL integration and worker crash recovery, checks Prometheus and Grafana, runs the 100-job load test, and removes the temporary stack.
 
 For a source-only demo, install Go 1.23 or newer. Run `go run .` in one terminal and `go run . worker` in another. The coordinator uses a local JSON queue by default. Run `go test ./...` and `go vet ./...` for the basic Go checks.
 

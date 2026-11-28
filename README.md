@@ -1,49 +1,72 @@
 # AtlasEngine
 
-AtlasEngine is a Go job execution platform with a PostgreSQL queue, independently scalable HTTP workers, and CPU inference. It demonstrates concurrent job claiming, failure recovery, and resource-aware scheduling.
+[![AtlasEngine CI](https://github.com/SharifWaqas/AtlasEngine/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/SharifWaqas/AtlasEngine/actions/workflows/test.yml)
 
-## Run the stack
+AtlasEngine is a distributed job execution platform built in Go. A coordinator accepts jobs over HTTP, PostgreSQL stores the queue, and independent workers claim jobs and run SHA-256 hashing or batched CPU inference. The project explores how to recover work after a worker crashes and how to match jobs to workers with different capabilities.
 
-Install Go 1.23+ for local builds and Docker with Compose for the full stack.
+## How it works
 
-```powershell
+```mermaid
+flowchart TD
+    Client["Job client"] -->|Submit and query| Coordinator["Go coordinator"]
+    Coordinator <-->|Queue transactions| Database["PostgreSQL"]
+    Workers["Worker processes"] -->|Claim, renew, and complete| Coordinator
+```
+
+- **Durable queue.** Replaying a submission with the same key and inputs returns the original job. Workers claim jobs in PostgreSQL transactions.
+- **Crash recovery.** Workers renew leases while they run. Expired jobs can be retried, and a stale attempt cannot overwrite a newer result. Retries can execute a job more than once.
+- **Resource-aware scheduling.** The scheduler matches jobs to workers by declared workload kind and memory. It maximizes the number of assignments in a bounded snapshot, then total job priority. FIFO and greedy policies are available for comparison.
+
+## Run locally
+
+Start Docker with Compose and run this from the repository root.
+
+```sh
 docker compose up --build --wait --scale worker=3
-$headers = @{ Authorization = 'Bearer atlas-local-demo-token' }
-$body = @{ key = "demo-$([guid]::NewGuid())"; payload = 'hello'; priority = 5 } | ConvertTo-Json
-$job = Invoke-RestMethod http://localhost:8080/jobs -Method Post -Headers $headers -ContentType application/json -Body $body
-Invoke-RestMethod "http://localhost:8080/jobs/$($job.id)" -Headers $headers
 ```
 
-Query the job again if it is queued or running. Its result is the SHA-256 digest of its payload. Open [Prometheus](http://localhost:9090) or [Grafana](http://localhost:3000). Grafana's local credentials are `atlas` / `atlas-local-demo-admin`. `docker compose down` stops the stack and retains the named volumes.
-
-For a standalone demo, open two PowerShell terminals in the project folder. Run `.\bin\atlas.exe` in the first and `.\bin\atlas.exe worker` in the second. The Windows release archive includes this executable. With a source checkout and Go installed, use `go run .` and `go run . worker` instead. The standalone coordinator defaults to a JSON snapshot. Use `DATABASE_URL` to select PostgreSQL or `ATLAS_STATE` to choose a JSON snapshot path.
-
-## Run inference
+Submit a hash job from PowerShell and read its state.
 
 ```powershell
-$modelInput = @{ model = 'iris-v1'; features = @(@(5.1,3.5,1.4,0.2), @(6.9,3.1,5.4,2.1)) } | ConvertTo-Json -Compress -Depth 4
-$body = @{ key = "iris-$([guid]::NewGuid())"; kind = 'inference'; memory_mb = 128; payload = $modelInput } | ConvertTo-Json -Compress
-$job = Invoke-RestMethod http://localhost:8080/jobs -Method Post -Headers $headers -ContentType application/json -Body $body
-Invoke-RestMethod "http://localhost:8080/jobs/$($job.id)" -Headers $headers
+$baseUrl = 'http://localhost:8080'
+$headers = @{ Authorization = 'Bearer atlas-local-demo-token' }
+$body = @{ key = 'readme-demo'; payload = 'hello'; priority = 5 } | ConvertTo-Json
+$job = Invoke-RestMethod "$baseUrl/jobs" -Method Post -Headers $headers -ContentType 'application/json' -Body $body
+Invoke-RestMethod "$baseUrl/jobs/$($job.id)" -Headers $headers
 ```
 
-The result field contains JSON with predictions and three class probabilities per row. The existing three-feature array still selects the original binary classifier. See the [model card](docs/model-card.md).
+In Bash or Zsh, use the following commands. Replace `JOB_ID` with the `id` from the first response.
 
-## Validate and explore
+```sh
+curl -fsS http://localhost:8080/jobs \
+  -H 'Authorization: Bearer atlas-local-demo-token' \
+  -H 'Content-Type: application/json' \
+  --data '{"key":"readme-demo","payload":"hello","priority":5}'
 
-| Task | Command or guide |
+curl -fsS http://localhost:8080/jobs/JOB_ID \
+  -H 'Authorization: Bearer atlas-local-demo-token'
+```
+
+Repeat the status request until `state` is `done`. The `result` field contains the SHA-256 digest of `hello`. To try batch inference, submit a job with `kind` set to `inference` and use the payload example in the [model card](docs/model-card.md).
+
+Open [Grafana](http://localhost:3000) with the local demo credentials `atlas` / `atlas-local-demo-admin` to see queue and worker metrics. [Prometheus](http://localhost:9090) is also available. Run `docker compose down` to stop the stack and keep the named volumes.
+
+## Verified results
+
+| Check | Result |
 | --- | --- |
-| Local tests and lint | `go test -count=1 ./...` and `go vet ./...` |
-| Full release check | `python scripts/release_check.py --compose` with Python 3.10+, Go, and Docker running |
-| PostgreSQL integration | Set `ATLAS_TEST_DATABASE_URL` to an isolated PostgreSQL database, then run `go test -race -count=1 ./...` |
-| Network HTTP tests | Set `ATLAS_TEST_NETWORK=1` to use real loopback listeners |
-| Scheduling comparison | [Benchmark methodology and results](docs/benchmarks.md) |
-| Queue guarantees and operations | [Architecture and runbook](docs/operations.md) |
-| Load test | Set `ATLAS_API_TOKEN` to the stack token, then run `go run ./cmd/atlasload -jobs 100 -concurrency 16` |
-| Worker crash and coordinator replacement | Set `ATLAS_TEST_CHAOS=1` and `ATLAS_TEST_DATABASE_URL`, then run `go test -run '^TestChaosWorkerCrashAndCoordinatorRestart$' -v` |
-| AWS configuration | [Private ECS deployment](infra/aws/README.md) |
-| Verification history | [Development status](DEVELOPMENT_STATUS.md) |
+| Local end-to-end load | 100 of 100 jobs completed with zero errors or timeouts. With three workers and client concurrency of 16, the run measured **96.55 jobs/sec** and **359 ms p95 completion latency**. |
+| Heterogeneous scheduling simulation | The optimal scheduler assigned all 32 jobs in the first round. FIFO and greedy each assigned 16 in that round. |
+| GitHub Actions | Go race tests with PostgreSQL, Docker Compose release checks, and CloudFormation lint passed. |
 
-The Compose credentials are for private local development. AWS configuration expects a private VPC and database, Secrets Manager values, and a preconfigured deployment environment.
+[Benchmark methodology](docs/benchmarks.md) · [Passing GitHub Actions run](https://github.com/SharifWaqas/AtlasEngine/actions/runs/46102412799)
 
-The release check starts a temporary Compose project on automatically assigned loopback ports, runs PostgreSQL integration and worker-crash tests, verifies the metrics and Grafana dashboard, runs a 100-job load check, and removes its temporary services and volumes.
+To reproduce the Compose release checks, run `python scripts/release_check.py --compose` with Python 3.10+, Go, and Docker running. The script starts an isolated stack, tests PostgreSQL integration and worker crash recovery, checks Prometheus and Grafana, runs the 100-job load test, and removes the temporary stack.
+
+For a source-only demo, install Go 1.23 or newer. Run `go run .` in one terminal and `go run . worker` in another. The coordinator uses a local JSON queue by default. Run `go test ./...` and `go vet ./...` for the basic Go checks.
+
+## Project guides
+
+- [Architecture, API reference, and operations](docs/operations.md)
+- [Iris model and batch inference payloads](docs/model-card.md)
+- [AWS ECS deployment configuration](infra/aws/README.md)
